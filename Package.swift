@@ -4,10 +4,15 @@ import PackageDescription
 let package = Package(
     name: "Awake",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "Awake", targets: ["Awake"])],
+    products: [
+        .executable(name: "Awake", targets: ["Awake"]),
+        .executable(name: "AwakeLidGuard", targets: ["AwakeLidGuard"]),
+    ],
     targets: [
-        .target(name: "AwakeCore"),
-        .executableTarget(name: "Awake", dependencies: ["AwakeCore"]),
-        .testTarget(name: "AwakeCoreTests", dependencies: ["AwakeCore"]),
+        .target(name: "AwakePower"),
+        .target(name: "AwakeCore", dependencies: ["AwakePower"]),
+        .executableTarget(name: "Awake", dependencies: ["AwakeCore", "AwakePower"]),
+        .executableTarget(name: "AwakeLidGuard", dependencies: ["AwakePower"]),
+        .testTarget(name: "AwakeCoreTests", dependencies: ["AwakeCore", "AwakePower"]),
     ]
 )

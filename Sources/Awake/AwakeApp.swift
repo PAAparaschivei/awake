@@ -12,7 +12,10 @@ struct AwakeApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let session = SessionController()
+    private let session = SessionController(closedLid: ClosedLidController(
+        helperURL: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AwakeLidGuard"),
+        dryRun: CommandLine.arguments.contains("--test-lid-helper")
+    ))
     private let popover = NSPopover()
     private var item: NSStatusItem?
     private var observation: AnyCancellable?
@@ -30,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let name: NSAppearance.Name = CommandLine.arguments[index + 1] == "light" ? .aqua : .darkAqua
             NSApp.appearance = NSAppearance(named: name)
         }
+        session.setAllowsClosedLid(CommandLine.arguments.contains("--verify-installed")
+                                  ? false : (UserDefaults.standard.object(forKey: "allowsClosedLid") as? Bool ?? false))
+
         popover.behavior = CommandLine.arguments.contains("--show-popover") ? .applicationDefined : .transient
         popover.appearance = NSApp.appearance
         popover.animates = true
@@ -38,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             testDuration: Self.testDuration,
             quit: { NSApp.terminate(nil) }
         ))
-        popover.contentSize = NSSize(width: 288, height: 282)
+        popover.contentSize = NSSize(width: 288, height: 346)
 
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.autosaveName = "Awake"
@@ -180,6 +186,26 @@ struct AwakePopover: View {
             }
             .font(.caption).foregroundStyle(.secondary)
             .accessibilityElement(children: .combine)
+
+            if session.supportsClosedLid {
+                VStack(alignment: .leading, spacing: 5) {
+                    Toggle("Keep awake with lid closed", isOn: Binding(
+                        get: { session.allowsClosedLid },
+                        set: {
+                            session.setAllowsClosedLid($0)
+                            UserDefaults.standard.set($0, forKey: "allowsClosedLid")
+                        }
+                    ))
+                    .toggleStyle(.checkbox).font(.caption)
+                    if session.allowsClosedLid {
+                        Text(session.closedLidMessage ?? (session.closedLidActive
+                             ? "Closed-lid mode active. Stops at 15% battery."
+                             : "Admin approval each time it starts. Stops at 15% battery."))
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
 
             if let error = session.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
