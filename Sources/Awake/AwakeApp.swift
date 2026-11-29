@@ -1,5 +1,6 @@
 import AppKit
 import AwakeCore
+import AwakePower
 import Combine
 import SwiftUI
 
@@ -11,17 +12,26 @@ struct AwakeApp: App {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let session = SessionController(closedLid: ClosedLidController(
         helperURL: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AwakeLidGuard"),
         dryRun: CommandLine.arguments.contains("--test-lid-helper")
     ))
     private let popover = NSPopover()
+    private let model = PopoverModel()
     private var item: NSStatusItem?
     private var observation: AnyCancellable?
+    private var control: ControlServer?
+    private var icons: [StatusIcon.State: NSImage] = [:]
+    private var shownIcon: StatusIcon.State?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if let index = CommandLine.arguments.firstIndex(of: "--render-previews"),
+           CommandLine.arguments.indices.contains(index + 1) {
+            PreviewRenderer.run(directory: CommandLine.arguments[index + 1])
+            exit(0)
+        }
         if let identity = Bundle.main.bundleIdentifier,
            NSRunningApplication.runningApplications(withBundleIdentifier: identity)
             .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
@@ -39,12 +49,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = CommandLine.arguments.contains("--show-popover") ? .applicationDefined : .transient
         popover.appearance = NSApp.appearance
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: AwakePopover(
             session: session,
+            model: model,
             testDuration: Self.testDuration,
-            quit: { NSApp.terminate(nil) }
-        ))
-        popover.contentSize = NSSize(width: 288, height: 346)
+            quit: { NSApp.terminate(nil) },
+            close: { [weak self] in self?.popover.performClose(nil) }
+        ).background(Color(nsColor: .windowBackgroundColor)))
+        popover.contentSize = NSSize(width: Self.width, height: 380)
 
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.autosaveName = "Awake"
@@ -61,10 +74,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil
         )
+        startControl()
         if CommandLine.arguments.contains("--show-popover") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self, !self.popover.isShown else { return }
                 self.togglePopover()
+                self.applyPreview()
             }
         }
         if CommandLine.arguments.contains("--verify-installed") {
@@ -82,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        control?.stop()
         session.shutdown()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
@@ -92,19 +108,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateIcon() {
-        let symbol = session.isActive ? "sun.max.fill" : "moon.zzz"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Awake")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .medium))
-        image?.isTemplate = true
-        item?.button?.image = image
+        let state = StatusIcon.state(active: session.isActive, remainingSeconds: session.remainingSeconds)
+        if state != shownIcon {
+            shownIcon = state
+            // One image per state, so the same state always shows the identical image.
+            let image = icons[state] ?? StatusIcon.image(state)
+            icons[state] = image
+            item?.button?.image = image
+        }
         let value = session.isActive ? (session.remainingTime.map { "\($0) remaining" } ?? "On") : "Off"
-        item?.button?.toolTip = "Awake: \(value)"
-        item?.button?.setAccessibilityValue(value)
-        if let view = popover.contentViewController?.view {
-            view.layoutSubtreeIfNeeded()
-            popover.contentSize = NSSize(width: 288, height: max(282, view.fittingSize.height))
+        if item?.button?.toolTip != "Awake: \(value)" {
+            item?.button?.toolTip = "Awake: \(value)"
+            item?.button?.setAccessibilityValue(value)
+        }
+        if popover.isShown { fitPopover() }
+    }
+
+    private static let width: CGFloat = 280
+
+    private func fitPopover() {
+        guard let view = popover.contentViewController?.view else { return }
+        view.layoutSubtreeIfNeeded()
+        let size = NSSize(width: Self.width, height: max(300, view.fittingSize.height))
+        if popover.contentSize != size { popover.contentSize = size }
+    }
+
+    /// The `awake` command reaches the session here. Development builds without a bundle keep
+    /// away from the installed app's socket unless a path is given.
+    private func startControl() {
+        guard !CommandLine.arguments.contains("--verify-installed"),
+              Bundle.main.bundleIdentifier != nil
+                || ProcessInfo.processInfo.environment["AWAKE_CONTROL_SOCKET"] != nil else { return }
+        control = try? ControlServer { [session] line in
+            guard let command = AwakeCommand(wire: line) else { return "error: Unknown command." }
+            return session.perform(command)
         }
     }
+
+    // Explicit design-review hook: --show-popover --preview off|timed|long|on, then optionally
+    // --keys <text> typed into the real window and --snapshot <png> of the popover's own view.
+    private func applyPreview() {
+        let arguments = CommandLine.arguments
+        func value(_ flag: String) -> String? {
+            guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else { return nil }
+            return arguments[index + 1]
+        }
+        guard let state = value("--preview") else { return }
+        switch state {
+        case "timed": session.start(duration: 6312)
+        case "long": session.start(duration: 9 * 3600 + 720)
+        case "on": session.start()
+        default: break
+        }
+        guard let view = popover.contentViewController?.view, let window = view.window else { return }
+        print("WINDOW \(window.windowNumber)")
+        fflush(stdout)
+        Task { @MainActor [self] in
+            try? await Task.sleep(for: .seconds(1.4))
+            // In --keys, "~" is Return, "!" is Escape and "^" is Command-Q.
+            for character in value("--keys") ?? "" {
+                let special: [Character: (String, UInt16)] = ["~": ("\r", 36), "!": ("\u{1B}", 53), "^": ("q", 12)]
+                let (text, code) = special[character] ?? (String(character), 0)
+                for kind in [NSEvent.EventType.keyDown, .keyUp] {
+                    guard let event = NSEvent.keyEvent(
+                        with: kind, location: .zero, modifierFlags: character == "^" ? .command : [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                        characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else { continue }
+                    // Key equivalents are routed by the application, plain keys by the window.
+                    if character == "^" { NSApp.sendEvent(event) } else { window.sendEvent(event) }
+                }
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard let path = value("--snapshot") else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            fitPopover()
+            view.layoutSubtreeIfNeeded()
+            if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+            }
+            let first = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
+            print("SNAPSHOT \(path) key=\(window.isKeyWindow) responder=\(first) size=\(Int(view.bounds.width))x\(Int(view.bounds.height)) session=\(session.remainingTime ?? (session.isActive ? "on" : "off"))")
+            fflush(stdout)
+            NSApp.terminate(nil)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) { model.isOpen = false }
 
     @objc private func didWake() { session.refreshRemainingTime() }
 
@@ -114,6 +204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
         } else {
             session.refreshRemainingTime()
+            model.battery = PowerState.battery
+            model.isOpen = true
+            fitPopover()
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             if let window = popover.contentViewController?.view.window {
@@ -131,108 +224,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let seconds = TimeInterval(arguments[index + 1]),
               seconds.isFinite, (1...30).contains(seconds) else { return nil }
         return seconds
-    }
-}
-
-struct AwakePopover: View {
-    @ObservedObject var session: SessionController
-    let testDuration: TimeInterval?
-    let quit: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                Image(systemName: session.isActive ? "sun.max.fill" : "moon.zzz")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(session.isActive ? Color.accentColor : Color.secondary)
-                    .frame(width: 30)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Awake").font(.headline)
-                    Text(session.isActive ? "Keeping your Mac awake" : "Your Mac can sleep normally")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 8) {
-                stateButton("On", selected: session.isActive && session.remainingSeconds == nil) {
-                    session.start()
-                }
-                stateButton("Off", selected: !session.isActive) { session.stop() }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("KEEP AWAKE FOR").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    ForEach(1...4, id: \.self) { hours in
-                        stateButton("\(hours)h", selected: session.selectedHours == hours) {
-                            session.start(duration: testDuration ?? Double(hours * 3600), hours: hours)
-                        }
-                        .accessibilityLabel("\(hours) hour\(hours == 1 ? "" : "s")")
-                    }
-                }
-            }
-
-            HStack(spacing: 6) {
-                Circle().fill(session.isActive ? Color.accentColor : Color.secondary.opacity(0.5))
-                    .frame(width: 6, height: 6).accessibilityHidden(true)
-                if let remaining = session.remainingTime {
-                    Text("\(remaining) remaining").monospacedDigit()
-                } else {
-                    Text(session.status)
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            .accessibilityElement(children: .combine)
-
-            if session.supportsClosedLid {
-                VStack(alignment: .leading, spacing: 5) {
-                    Toggle("Keep awake with lid closed", isOn: Binding(
-                        get: { session.allowsClosedLid },
-                        set: {
-                            session.setAllowsClosedLid($0)
-                            UserDefaults.standard.set($0, forKey: "allowsClosedLid")
-                        }
-                    ))
-                    .toggleStyle(.checkbox).font(.caption)
-                    if session.allowsClosedLid {
-                        Text(session.closedLidMessage ?? (session.closedLidActive
-                             ? "Closed-lid mode active. Stops at 15% battery."
-                             : "Admin approval each time it starts. Stops at 15% battery."))
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            if let error = session.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-            HStack {
-                Spacer()
-                Button("Quit Awake", action: quit)
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .font(.caption).keyboardShortcut("q")
-            }
-        }
-        .padding(20)
-        .frame(width: 288)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-
-    private func stateButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).font(.system(size: 13, weight: .medium))
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                .frame(maxWidth: .infinity).frame(height: 24)
-        }
-        .buttonStyle(.bordered)
-        .tint(selected ? .accentColor : nil)
-        .accessibilityValue(selected ? "Selected" : "")
     }
 }

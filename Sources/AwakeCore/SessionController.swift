@@ -21,6 +21,9 @@ public final class SessionController: ObservableObject {
 
     public var ownedProcessIdentifier: Int32? { process?.processIdentifier }
 
+    /// When the timed session ends. Nil when off or running with no limit.
+    public var endsAt: Date? { deadline }
+
     public var status: String {
         if !isActive { return "Inactive" }
         return remainingSeconds == nil ? "On until you turn it off" : "Timed session running"
@@ -96,9 +99,10 @@ public final class SessionController: ObservableObject {
             isActive = true
             if allowsClosedLid { closedLid?.start(duration: duration) }
             if duration != nil {
-                let tick = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                     Task { @MainActor [weak self] in self?.refreshRemainingTime() }
                 }
+                tick.tolerance = 0.1
                 timer = tick
                 RunLoop.main.add(tick, forMode: .common)
             }
@@ -106,6 +110,16 @@ public final class SessionController: ObservableObject {
             closedLid?.stop()
             errorMessage = "Could not start caffeinate: \(error.localizedDescription)"
         }
+    }
+
+    /// Adds time to a timed session. Starts one when off; a session with no limit stays as it is.
+    public func extend(by seconds: TimeInterval) {
+        guard seconds.isFinite, seconds > 0 else {
+            errorMessage = "Choose a duration greater than zero."
+            return
+        }
+        if isActive && deadline == nil { return }
+        start(duration: (deadline.map { max(0, $0.timeIntervalSinceNow) } ?? 0) + seconds)
     }
 
     public func stop() {
@@ -128,7 +142,8 @@ public final class SessionController: ObservableObject {
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 {
             stop()
-        } else {
+        } else if remainingSeconds != Int(ceil(remaining)) {
+            // Publish once a second, not on every tick: each change redraws the menu bar item.
             remainingSeconds = Int(ceil(remaining))
         }
     }
